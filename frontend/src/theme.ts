@@ -34,3 +34,4 @@ export const radius = {
 };
 
 export const PALERMO_CENTER = { latitude: 38.1157, longitude: 13.3615 };
+export const ITALY_CENTER = { latitude: 42.5, longitude: 12.5 };

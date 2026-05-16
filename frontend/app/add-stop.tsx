@@ -20,6 +20,7 @@ import * as ImagePicker from "expo-image-picker";
 import * as Haptics from "expo-haptics";
 import { useAuth } from "@/src/context/AuthContext";
 import { colors, spacing, radius } from "@/src/theme";
+import { t } from "@/src/i18n";
 
 const BACKEND_URL = process.env.EXPO_PUBLIC_BACKEND_URL;
 
@@ -52,7 +53,7 @@ export default function AddStop() {
       setSearching(true);
       try {
         const r = await fetch(
-          `${BACKEND_URL}/api/geocode/search?q=${encodeURIComponent(q + ", Palermo")}`,
+          `${BACKEND_URL}/api/geocode/search?q=${encodeURIComponent(q)}`,
           { headers: token ? { Authorization: `Bearer ${token}` } : {} }
         );
         if (r.ok) setSuggestions(await r.json());
@@ -103,7 +104,7 @@ export default function AddStop() {
       } else {
         const perm = await ImagePicker.requestCameraPermissionsAsync();
         if (!perm.granted) {
-          Alert.alert("Permission needed", "Camera permission is required");
+          Alert.alert(t.cameraPermissionTitle);
           setOcrBusy(false);
           return;
         }
@@ -147,7 +148,7 @@ export default function AddStop() {
       }
       setShowCamera(false);
     } catch (e: any) {
-      Alert.alert("Scan failed", String(e?.message || e));
+      Alert.alert(t.scanFailed, String(e?.message || e));
     } finally {
       setOcrBusy(false);
     }
@@ -155,7 +156,7 @@ export default function AddStop() {
 
   const save = async () => {
     if (!picked) {
-      Alert.alert("Pick an address", "Select a suggestion from the autocomplete list");
+      Alert.alert(t.pickSuggestion);
       return;
     }
     setSaving(true);
@@ -180,7 +181,7 @@ export default function AddStop() {
       }
       router.back();
     } catch (e: any) {
-      Alert.alert("Save failed", String(e?.message || e));
+      Alert.alert(t.saveFailed, String(e?.message || e));
     } finally {
       setSaving(false);
     }
@@ -192,7 +193,7 @@ export default function AddStop() {
         <Pressable testID="close-modal" onPress={() => router.back()} style={styles.iconBtn} hitSlop={10}>
           <Ionicons name="close" size={22} color={colors.onSurface} />
         </Pressable>
-        <Text style={styles.headerTitle}>Add a delivery stop</Text>
+        <Text style={styles.headerTitle}>{t.addStop}</Text>
         <View style={{ width: 36 }} />
       </View>
 
@@ -214,15 +215,13 @@ export default function AddStop() {
               <Ionicons name="scan" size={26} color={colors.brand} />
             </View>
             <View style={{ flex: 1 }}>
-              <Text style={styles.scanTitle}>Scan shipping label</Text>
-              <Text style={styles.scanSubtitle}>
-                Auto-fill address with AI vision OCR
-              </Text>
+              <Text style={styles.scanTitle}>{t.scanLabel}</Text>
+              <Text style={styles.scanSubtitle}>{t.scanLabelSub}</Text>
             </View>
             <Ionicons name="chevron-forward" size={20} color={colors.onSurfaceTertiary} />
           </Pressable>
 
-          <Text style={styles.label}>Address</Text>
+          <Text style={styles.label}>{t.address}</Text>
           <View style={styles.inputWrap}>
             <Ionicons name="location-outline" size={18} color={colors.onSurfaceTertiary} />
             <TextInput
@@ -232,7 +231,7 @@ export default function AddStop() {
                 setAddress(t);
                 setPicked(null);
               }}
-              placeholder="Start typing a Palermo address..."
+              placeholder={t.addressPh}
               placeholderTextColor={colors.onSurfaceTertiary}
               style={styles.input}
               autoCorrect={false}
@@ -262,32 +261,32 @@ export default function AddStop() {
             <View style={styles.picked} testID="picked-address">
               <Ionicons name="checkmark-circle" size={16} color={colors.success} />
               <Text style={styles.pickedText} numberOfLines={2}>
-                Address confirmed
+                {t.addressConfirmed}
               </Text>
             </View>
           )}
 
-          <Text style={styles.label}>Recipient (optional)</Text>
+          <Text style={styles.label}>{t.recipient}</Text>
           <View style={styles.inputWrap}>
             <Ionicons name="person-outline" size={18} color={colors.onSurfaceTertiary} />
             <TextInput
               testID="recipient-input"
               value={recipient}
               onChangeText={setRecipient}
-              placeholder="Name or company"
+              placeholder={t.recipientPh}
               placeholderTextColor={colors.onSurfaceTertiary}
               style={styles.input}
             />
           </View>
 
-          <Text style={styles.label}>Notes (optional)</Text>
+          <Text style={styles.label}>{t.notes}</Text>
           <View style={[styles.inputWrap, { alignItems: "flex-start", minHeight: 80 }]}>
             <Ionicons name="document-text-outline" size={18} color={colors.onSurfaceTertiary} style={{ marginTop: 10 }} />
             <TextInput
               testID="notes-input"
               value={notes}
               onChangeText={setNotes}
-              placeholder="Buzzer, floor, time window..."
+              placeholder={t.notesPh}
               placeholderTextColor={colors.onSurfaceTertiary}
               style={[styles.input, { minHeight: 70, textAlignVertical: "top", paddingTop: 10 }]}
               multiline
@@ -311,7 +310,7 @@ export default function AddStop() {
             ) : (
               <>
                 <Ionicons name="add-circle" size={18} color={colors.onBrand} />
-                <Text style={styles.saveText}>Add stop to today's route</Text>
+                <Text style={styles.saveText}>{t.addToRoute}</Text>
               </>
             )}
           </Pressable>
@@ -338,7 +337,7 @@ export default function AddStop() {
               >
                 <Ionicons name="close" size={22} color="#fff" />
               </Pressable>
-              <Text style={styles.camTitle}>Align label inside frame</Text>
+              <Text style={styles.camTitle}>{t.cameraTitle}</Text>
               <View style={{ width: 36 }} />
             </View>
 
@@ -351,7 +350,7 @@ export default function AddStop() {
 
             <View style={styles.camFooter}>
               <Text style={styles.camHint}>
-                {ocrBusy ? "Extracting address with AI..." : "Tap the shutter to capture & extract"}
+                {ocrBusy ? t.extracting : t.cameraHint}
               </Text>
               <Pressable
                 testID="capture-button"

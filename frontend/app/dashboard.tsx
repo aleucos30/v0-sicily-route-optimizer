@@ -1,24 +1,18 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  StyleSheet,
-  View,
-  Text,
-  Pressable,
-  ScrollView,
-  Switch,
-  ActivityIndicator,
-  RefreshControl,
-  Platform,
-  Alert,
+  StyleSheet, View, Text, Pressable, ScrollView, Switch,
+  ActivityIndicator, RefreshControl, Platform, Alert, Linking,
 } from "react-native";
 import { SafeAreaView, useSafeAreaInsets } from "react-native-safe-area-context";
 import { Ionicons } from "@expo/vector-icons";
 import { useRouter, useFocusEffect } from "expo-router";
 import BottomSheet, { BottomSheetFlatList } from "@gorhom/bottom-sheet";
 import * as Haptics from "expo-haptics";
+import * as Location from "expo-location";
 import MapView from "@/src/components/MapView";
 import { useAuth } from "@/src/context/AuthContext";
-import { colors, spacing, radius, PALERMO_CENTER } from "@/src/theme";
+import { colors, spacing, radius, ITALY_CENTER } from "@/src/theme";
+import { t } from "@/src/i18n";
 
 const BACKEND_URL = process.env.EXPO_PUBLIC_BACKEND_URL;
 
@@ -31,18 +25,30 @@ type Delivery = {
   notes?: string | null;
   in_ztl: boolean;
   status: string;
+  order_index?: number;
 };
 
 type ZtlPoint = { latitude: number; longitude: number };
 
+type RouteResult = {
+  order: { id: string; address: string; lat: number; lon: number; in_ztl: boolean }[];
+  polyline: number[][];
+  distance_km: number;
+  duration_min: number;
+  start: { lat: number; lon: number };
+};
+
 export default function Dashboard() {
   const router = useRouter();
   const insets = useSafeAreaInsets();
-  const { user, token, logout, updateProfile } = useAuth();
+  const { user, token, logout, updateProfile, refresh } = useAuth();
   const [deliveries, setDeliveries] = useState<Delivery[]>([]);
   const [ztl, setZtl] = useState<ZtlPoint[]>([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
+  const [route, setRoute] = useState<RouteResult | null>(null);
+  const [optimizing, setOptimizing] = useState(false);
+  const [myPos, setMyPos] = useState<{ lat: number; lon: number } | null>(null);
 
   const sheetRef = useRef<BottomSheet>(null);
   const snapPoints = useMemo(() => ["30%", "55%", "90%"], []);
@@ -66,9 +72,64 @@ export default function Dashboard() {
     }
   }, [token]);
 
+  const requestLocation = useCallback(async (): Promise<{ lat: number; lon: number } | null> => {
+    if (Platform.OS === "web") {
+      // Try browser geolocation
+      try {
+        return await new Promise((resolve) => {
+          if (typeof navigator === "undefined" || !navigator.geolocation) {
+            resolve(null);
+            return;
+          }
+          navigator.geolocation.getCurrentPosition(
+            (p) => resolve({ lat: p.coords.latitude, lon: p.coords.longitude }),
+            () => resolve(null),
+            { enableHighAccuracy: true, timeout: 8000 }
+          );
+        });
+      } catch {
+        return null;
+      }
+    }
+    const { status, canAskAgain } = await Location.requestForegroundPermissionsAsync();
+    if (status !== "granted") {
+      if (!canAskAgain) {
+        Alert.alert(t.locationPermissionTitle, t.locationPermissionMsg, [
+          { text: t.cancel, style: "cancel" },
+          { text: t.openSettings, onPress: () => Linking.openSettings() },
+        ]);
+      }
+      return null;
+    }
+    try {
+      const loc = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced });
+      return { lat: loc.coords.latitude, lon: loc.coords.longitude };
+    } catch {
+      return null;
+    }
+  }, []);
+
+  const pingLocation = useCallback(async () => {
+    if (!token) return;
+    const pos = await requestLocation();
+    if (!pos) return;
+    setMyPos(pos);
+    try {
+      await fetch(`${BACKEND_URL}/api/location/ping`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ lat: pos.lat, lon: pos.lon }),
+      });
+    } catch {}
+  }, [token, requestLocation]);
+
   useEffect(() => {
     if (!user) {
       router.replace("/login");
+      return;
+    }
+    if (!user.role) {
+      router.replace("/onboarding");
       return;
     }
     (async () => {
@@ -76,7 +137,12 @@ export default function Dashboard() {
       await fetchAll();
       setLoading(false);
     })();
-  }, [user, fetchAll, router]);
+    // Initial location ping for employees & private
+    pingLocation();
+    // Periodic ping every 60s
+    const id = setInterval(pingLocation, 60000);
+    return () => clearInterval(id);
+  }, [user, fetchAll, router, pingLocation]);
 
   useFocusEffect(
     useCallback(() => {
@@ -86,7 +152,7 @@ export default function Dashboard() {
 
   const onRefresh = async () => {
     setRefreshing(true);
-    await fetchAll();
+    await Promise.all([fetchAll(), pingLocation(), refresh()]);
     setRefreshing(false);
   };
 
@@ -123,49 +189,132 @@ export default function Dashboard() {
     }
   };
 
+  const handleOptimize = async () => {
+    if (!token) return;
+    const pending = deliveries.filter((d) => d.status !== "done");
+    if (pending.length === 0) {
+      Alert.alert(t.optimizeRoute, t.noPendingStops);
+      return;
+    }
+    if (Platform.OS !== "web") Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+    setOptimizing(true);
+    let start = myPos;
+    if (!start) start = await requestLocation();
+    if (!start) {
+      setOptimizing(false);
+      Alert.alert(t.locationPermissionTitle, t.locationPermissionMsg);
+      return;
+    }
+    try {
+      const r = await fetch(`${BACKEND_URL}/api/route/optimize`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ start_lat: start.lat, start_lon: start.lon }),
+      });
+      if (r.ok) {
+        const data: RouteResult = await r.json();
+        setRoute(data);
+        // refresh deliveries to get new order
+        await fetchAll();
+        if (Platform.OS !== "web") Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+      } else {
+        Alert.alert(t.optimizeRoute, await r.text());
+      }
+    } catch (e: any) {
+      Alert.alert(t.optimizeRoute, String(e?.message || e));
+    } finally {
+      setOptimizing(false);
+    }
+  };
+
   const handleLogout = () => {
-    Alert.alert("Logout", "Sign out from SpeedyMap?", [
-      { text: "Cancel", style: "cancel" },
-      { text: "Logout", style: "destructive", onPress: () => logout() },
+    Alert.alert(t.logout, t.logoutConfirm, [
+      { text: t.cancel, style: "cancel" },
+      { text: t.logout, style: "destructive", onPress: () => logout() },
     ]);
   };
 
   const vehicle = user?.vehicle_size || "medium";
   const ztlPass = user?.ztl_pass || false;
 
-  const markers = useMemo(
-    () =>
-      deliveries.map((d) => ({
+  const markers = useMemo(() => {
+    const out: any[] = [];
+    deliveries.forEach((d, i) => {
+      const ordered = (d.order_index ?? i + 1);
+      out.push({
         id: d.id,
         lat: d.lat,
         lon: d.lon,
         label: d.address,
         color: d.in_ztl && !ztlPass ? "red" : "orange",
-      })),
-    [deliveries, ztlPass]
-  );
+        badge: ordered,
+      });
+    });
+    if (myPos) {
+      out.push({ id: "_me_", lat: myPos.lat, lon: myPos.lon, label: "Tu sei qui", color: "green" });
+    }
+    return out;
+  }, [deliveries, ztlPass, myPos]);
+
+  // Center map: if we have my pos -> me; else first delivery; else Italy center
+  const mapCenter = useMemo(() => {
+    if (myPos) return { latitude: myPos.lat, longitude: myPos.lon };
+    if (deliveries[0]) return { latitude: deliveries[0].lat, longitude: deliveries[0].lon };
+    return ITALY_CENTER;
+  }, [myPos, deliveries]);
+
+  const mapZoom = useMemo(() => {
+    if (myPos || deliveries.length) return 12;
+    return 6;
+  }, [myPos, deliveries.length]);
+
+  // Animate FAB to stick to top of sheet
+  const fabAnimatedStyle = useAnimatedStyle(() => {
+    const idx = animatedIndex.current?.value ?? 0;
+    // sheet height fractions: 30/55/90
+    const heightPct = interpolate(idx, [0, 1, 2], [0.30, 0.55, 0.90], Extrapolate.CLAMP);
+    return { bottom: heightPct * 100 } as any;
+  });
 
   return (
     <View style={styles.root}>
-      {/* Map area - 70% */}
+      {/* Map area */}
       <View style={styles.mapWrap}>
-        <MapView center={PALERMO_CENTER} zoom={13} markers={markers} polygon={ztl} />
+        <MapView
+          center={mapCenter}
+          zoom={mapZoom}
+          markers={markers}
+          polygon={ztl}
+          polyline={route?.polyline || []}
+        />
 
-        {/* Top chip row - sticky chrome */}
+        {/* Top sticky chrome */}
         <SafeAreaView edges={["top"]} style={styles.topBarSafe} pointerEvents="box-none">
           <View style={styles.topBar} testID="chip-row">
             <View style={styles.headerLeft}>
               <View style={styles.brandDot} />
-              <Text style={styles.brandText}>SpeedyMap</Text>
+              <Text style={styles.brandText}>{t.brand}</Text>
             </View>
-            <Pressable
-              testID="logout-button"
-              onPress={handleLogout}
-              style={styles.iconBtn}
-              hitSlop={10}
-            >
-              <Ionicons name="log-out-outline" size={18} color={colors.onSurface} />
-            </Pressable>
+            <View style={{ flexDirection: "row", gap: 8 }}>
+              {route ? (
+                <Pressable
+                  testID="clear-route-btn"
+                  onPress={() => setRoute(null)}
+                  style={[styles.iconBtn, { width: "auto", paddingHorizontal: 12, flexDirection: "row", gap: 6 }]}
+                >
+                  <Ionicons name="close-circle" size={16} color={colors.error} />
+                  <Text style={{ color: colors.onSurface, fontSize: 12, fontWeight: "600" }}>{t.clearRoute}</Text>
+                </Pressable>
+              ) : null}
+              <Pressable
+                testID="logout-button"
+                onPress={handleLogout}
+                style={styles.iconBtn}
+                hitSlop={10}
+              >
+                <Ionicons name="log-out-outline" size={18} color={colors.onSurface} />
+              </Pressable>
+            </View>
           </View>
 
           <ScrollView
@@ -176,6 +325,7 @@ export default function Dashboard() {
           >
             {(["small", "medium", "large"] as const).map((s) => {
               const active = vehicle === s;
+              const label = s === "small" ? t.vehicleSmall : s === "medium" ? t.vehicleMedium : t.vehicleLarge;
               return (
                 <Pressable
                   testID={`vehicle-chip-${s}`}
@@ -188,9 +338,7 @@ export default function Dashboard() {
                     size={14}
                     color={active ? colors.onBrand : colors.onSurfaceSecondary}
                   />
-                  <Text style={[styles.chipText, active && styles.chipTextActive]}>
-                    {s[0].toUpperCase() + s.slice(1)}
-                  </Text>
+                  <Text style={[styles.chipText, active && styles.chipTextActive]}>{label}</Text>
                 </Pressable>
               );
             })}
@@ -203,7 +351,7 @@ export default function Dashboard() {
                 size={14}
                 color={ztlPass ? "#fff" : colors.onSurfaceSecondary}
               />
-              <Text style={[styles.chipText, ztlPass && { color: "#fff" }]}>ZTL Pass</Text>
+              <Text style={[styles.chipText, ztlPass && { color: "#fff" }]}>{t.ztlPass}</Text>
               <Switch
                 testID="ztl-toggle"
                 value={ztlPass}
@@ -216,24 +364,21 @@ export default function Dashboard() {
           </ScrollView>
         </SafeAreaView>
 
-        {/* FAB */}
-        <Pressable
-          testID="add-stop-fab"
-          onPress={() => {
-            if (Platform.OS !== "web") Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
-            router.push("/add-stop");
-          }}
-          style={({ pressed }) => [
-            styles.fab,
-            { bottom: 100 + insets.bottom },
-            pressed && { opacity: 0.85 },
-          ]}
-        >
-          <Ionicons name="add" size={28} color={colors.onBrand} />
-        </Pressable>
+        {/* Route info banner */}
+        {route ? (
+          <View style={[styles.routeBanner, { top: insets.top + 110 }]} testID="route-banner">
+            <Ionicons name="navigate-circle" size={20} color={colors.brand} />
+            <View style={{ flex: 1 }}>
+              <Text style={styles.routeTitle}>{t.routeReady}</Text>
+              <Text style={styles.routeSub}>
+                {route.distance_km} {t.kmTotal} · {route.duration_min} {t.minEstimated}
+              </Text>
+            </View>
+          </View>
+        ) : null}
       </View>
 
-      {/* Bottom sheet 30% */}
+      {/* Bottom sheet */}
       <BottomSheet
         ref={sheetRef}
         index={0}
@@ -241,10 +386,45 @@ export default function Dashboard() {
         backgroundStyle={styles.sheetBg}
         handleIndicatorStyle={styles.sheetHandle}
       >
+        {/* Persistent FAB cluster - sticks to sheet's top edge, always visible */}
+        <View pointerEvents="box-none" style={styles.fabCluster}>
+          <Pressable
+            testID="optimize-route-fab"
+            onPress={handleOptimize}
+            disabled={optimizing}
+            style={({ pressed }) => [
+              styles.fabSecondary,
+              optimizing && { opacity: 0.6 },
+              pressed && { opacity: 0.85 },
+            ]}
+          >
+            {optimizing ? (
+              <ActivityIndicator color={colors.brand} size="small" />
+            ) : (
+              <Ionicons name="navigate" size={22} color={colors.brand} />
+            )}
+          </Pressable>
+
+          <Pressable
+            testID="add-stop-fab"
+            onPress={() => {
+              if (Platform.OS !== "web") Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+              router.push("/add-stop");
+            }}
+            style={({ pressed }) => [styles.fab, pressed && { opacity: 0.85 }]}
+          >
+            <Ionicons name="add" size={28} color={colors.onBrand} />
+          </Pressable>
+        </View>
         <View style={styles.sheetHeader}>
-          <Text style={styles.sheetTitle}>Today's deliveries</Text>
+          <View>
+            <Text style={styles.sheetTitle}>{t.todayDeliveries}</Text>
+            {user?.company?.name ? (
+              <Text style={styles.sheetCompany}>{user.company.name}</Text>
+            ) : null}
+          </View>
           <Text style={styles.sheetCount}>
-            {deliveries.filter((d) => d.status !== "done").length} pending
+            {deliveries.filter((d) => d.status !== "done").length} {t.pending}
           </Text>
         </View>
         {loading ? (
@@ -254,22 +434,16 @@ export default function Dashboard() {
         ) : deliveries.length === 0 ? (
           <View style={styles.emptyWrap} testID="empty-deliveries">
             <Ionicons name="map-outline" size={42} color={colors.onSurfaceTertiary} />
-            <Text style={styles.emptyTitle}>No deliveries yet</Text>
-            <Text style={styles.emptyText}>
-              Tap the + button to add your first stop in Palermo.
-            </Text>
+            <Text style={styles.emptyTitle}>{t.noDeliveries}</Text>
+            <Text style={styles.emptyText}>{t.noDeliveriesSub}</Text>
           </View>
         ) : (
           <BottomSheetFlatList
             data={deliveries}
             keyExtractor={(d) => d.id}
-            contentContainerStyle={{ padding: spacing.lg, paddingBottom: 80 }}
+            contentContainerStyle={{ padding: spacing.lg, paddingBottom: 160 }}
             refreshControl={
-              <RefreshControl
-                refreshing={refreshing}
-                onRefresh={onRefresh}
-                tintColor={colors.brand}
-              />
+              <RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor={colors.brand} />
             }
             renderItem={({ item, index }) => (
               <DeliveryCard
@@ -288,49 +462,40 @@ export default function Dashboard() {
 }
 
 function DeliveryCard({
-  item,
-  index,
-  ztlPass,
-  onToggleDone,
-  onDelete,
+  item, index, ztlPass, onToggleDone, onDelete,
 }: {
-  item: Delivery;
-  index: number;
-  ztlPass: boolean;
-  onToggleDone: () => void;
-  onDelete: () => void;
+  item: Delivery; index: number; ztlPass: boolean;
+  onToggleDone: () => void; onDelete: () => void;
 }) {
   const ztlWarn = item.in_ztl && !ztlPass;
   const done = item.status === "done";
   return (
     <View style={[styles.card, done && { opacity: 0.55 }]} testID={`delivery-card-${item.id}`}>
       <View style={styles.cardIndex}>
-        <Text style={styles.cardIndexText}>{index + 1}</Text>
+        <Text style={styles.cardIndexText}>{item.order_index ?? index + 1}</Text>
       </View>
       <View style={{ flex: 1 }}>
         <Text style={[styles.cardAddr, done && { textDecorationLine: "line-through" }]} numberOfLines={2}>
           {item.address}
         </Text>
         {item.recipient ? (
-          <Text style={styles.cardRecipient} numberOfLines={1}>
-            {item.recipient}
-          </Text>
+          <Text style={styles.cardRecipient} numberOfLines={1}>{item.recipient}</Text>
         ) : null}
         <View style={styles.cardTags}>
           {ztlWarn ? (
             <View style={[styles.tag, styles.tagDanger]} testID={`ztl-warning-${item.id}`}>
               <Ionicons name="warning" size={11} color="#fff" />
-              <Text style={styles.tagDangerText}>ZTL — no pass</Text>
+              <Text style={styles.tagDangerText}>{t.ztlNoPass}</Text>
             </View>
           ) : item.in_ztl ? (
             <View style={[styles.tag, styles.tagInfo]}>
               <Ionicons name="shield-checkmark" size={11} color={colors.brand} />
-              <Text style={styles.tagInfoText}>ZTL (pass active)</Text>
+              <Text style={styles.tagInfoText}>{t.ztlPassActive}</Text>
             </View>
           ) : (
             <View style={[styles.tag, styles.tagOk]}>
               <Ionicons name="checkmark-circle" size={11} color={colors.success} />
-              <Text style={styles.tagOkText}>Outside ZTL</Text>
+              <Text style={styles.tagOkText}>{t.outsideZtl}</Text>
             </View>
           )}
         </View>
@@ -357,44 +522,29 @@ const styles = StyleSheet.create({
 
   topBarSafe: { position: "absolute", top: 0, left: 0, right: 0 },
   topBar: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "space-between",
-    paddingHorizontal: spacing.lg,
-    paddingTop: spacing.sm,
-    paddingBottom: spacing.xs,
+    flexDirection: "row", alignItems: "center", justifyContent: "space-between",
+    paddingHorizontal: spacing.lg, paddingTop: spacing.sm, paddingBottom: spacing.xs,
   },
   headerLeft: { flexDirection: "row", alignItems: "center", gap: 8 },
   brandDot: { width: 10, height: 10, borderRadius: 5, backgroundColor: colors.brand },
   brandText: { color: colors.onSurface, fontWeight: "800", fontSize: 16, letterSpacing: 0.3 },
   iconBtn: {
-    width: 36,
-    height: 36,
-    borderRadius: 12,
+    width: 36, height: 36, borderRadius: 12,
     backgroundColor: "rgba(17,17,17,0.85)",
-    alignItems: "center",
-    justifyContent: "center",
-    borderWidth: 1,
-    borderColor: colors.border,
+    alignItems: "center", justifyContent: "center",
+    borderWidth: 1, borderColor: colors.border,
   },
 
   chipRow: { height: 56 },
   chipRowContent: {
-    paddingHorizontal: spacing.lg,
-    alignItems: "center",
-    gap: spacing.sm,
-    height: 56,
+    paddingHorizontal: spacing.lg, alignItems: "center",
+    gap: spacing.sm, height: 56,
   },
   chip: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 6,
-    height: 36,
-    paddingHorizontal: 12,
-    borderRadius: radius.pill,
+    flexDirection: "row", alignItems: "center", gap: 6,
+    height: 36, paddingHorizontal: 12, borderRadius: radius.pill,
     backgroundColor: "rgba(17,17,17,0.9)",
-    borderWidth: 1,
-    borderColor: colors.border,
+    borderWidth: 1, borderColor: colors.border,
   },
   chipActive: { backgroundColor: colors.brand, borderColor: colors.brand },
   chipZtlActive: { backgroundColor: colors.success, borderColor: colors.success },
@@ -402,34 +552,42 @@ const styles = StyleSheet.create({
   chipTextActive: { color: colors.onBrand },
   chipDivider: { width: 1, height: 22, backgroundColor: colors.border, marginHorizontal: 4 },
 
+  routeBanner: {
+    position: "absolute", left: spacing.lg, right: spacing.lg,
+    backgroundColor: "rgba(17,17,17,0.96)",
+    borderRadius: radius.md, padding: spacing.md,
+    flexDirection: "row", alignItems: "center", gap: spacing.md,
+    borderWidth: 1, borderColor: colors.brand,
+  },
+  routeTitle: { color: colors.onSurface, fontWeight: "700", fontSize: 14 },
+  routeSub: { color: colors.onSurfaceTertiary, fontSize: 12, marginTop: 2 },
+
+  fabCluster: {
+    position: "absolute", right: spacing.lg, top: -72, gap: 12, alignItems: "center",
+    zIndex: 100,
+  },
   fab: {
-    position: "absolute",
-    right: spacing.lg,
-    width: 56,
-    height: 56,
-    borderRadius: 28,
+    width: 56, height: 56, borderRadius: 28,
     backgroundColor: colors.brand,
-    alignItems: "center",
-    justifyContent: "center",
-    shadowColor: colors.brand,
-    shadowOpacity: 0.5,
-    shadowRadius: 12,
-    shadowOffset: { width: 0, height: 4 },
+    alignItems: "center", justifyContent: "center",
     elevation: 8,
+  },
+  fabSecondary: {
+    width: 48, height: 48, borderRadius: 24,
+    backgroundColor: colors.surfaceSecondary,
+    borderWidth: 2, borderColor: colors.brand,
+    alignItems: "center", justifyContent: "center",
   },
 
   sheetBg: { backgroundColor: colors.surfaceSecondary },
   sheetHandle: { backgroundColor: colors.borderStrong, width: 44 },
   sheetHeader: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "space-between",
-    paddingHorizontal: spacing.lg,
-    paddingVertical: spacing.md,
-    borderBottomColor: colors.divider,
-    borderBottomWidth: 1,
+    flexDirection: "row", alignItems: "center", justifyContent: "space-between",
+    paddingHorizontal: spacing.lg, paddingVertical: spacing.md,
+    borderBottomColor: colors.divider, borderBottomWidth: 1,
   },
   sheetTitle: { color: colors.onSurface, fontSize: 18, fontWeight: "700" },
+  sheetCompany: { color: colors.brand, fontSize: 12, marginTop: 2, fontWeight: "600" },
   sheetCount: { color: colors.brand, fontSize: 13, fontWeight: "600" },
 
   emptyWrap: { alignItems: "center", padding: spacing.xl, gap: 8 },
@@ -437,35 +595,24 @@ const styles = StyleSheet.create({
   emptyText: { color: colors.onSurfaceTertiary, fontSize: 13, textAlign: "center" },
 
   card: {
-    flexDirection: "row",
-    backgroundColor: colors.surfaceTertiary,
-    borderRadius: radius.md,
-    padding: spacing.md,
-    marginBottom: spacing.sm,
-    alignItems: "center",
-    gap: spacing.md,
-    borderWidth: 1,
-    borderColor: colors.border,
+    flexDirection: "row", backgroundColor: colors.surfaceTertiary,
+    borderRadius: radius.md, padding: spacing.md, marginBottom: spacing.sm,
+    alignItems: "center", gap: spacing.md,
+    borderWidth: 1, borderColor: colors.border,
   },
   cardIndex: {
-    width: 28,
-    height: 28,
-    borderRadius: 14,
+    width: 28, height: 28, borderRadius: 14,
     backgroundColor: colors.brandTertiary,
-    alignItems: "center",
-    justifyContent: "center",
+    alignItems: "center", justifyContent: "center",
   },
   cardIndexText: { color: colors.brandSecondary, fontWeight: "700", fontSize: 13 },
   cardAddr: { color: colors.onSurface, fontSize: 14, fontWeight: "600" },
   cardRecipient: { color: colors.onSurfaceTertiary, fontSize: 12, marginTop: 2 },
   cardTags: { flexDirection: "row", marginTop: 6, gap: 6, flexWrap: "wrap" },
   tag: {
-    flexDirection: "row",
-    alignItems: "center",
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-    borderRadius: radius.pill,
-    gap: 4,
+    flexDirection: "row", alignItems: "center",
+    paddingHorizontal: 8, paddingVertical: 3,
+    borderRadius: radius.pill, gap: 4,
   },
   tagDanger: { backgroundColor: colors.error },
   tagDangerText: { color: "#fff", fontSize: 11, fontWeight: "700" },
@@ -475,13 +622,9 @@ const styles = StyleSheet.create({
   tagOkText: { color: colors.success, fontSize: 11, fontWeight: "700" },
 
   cardBtn: {
-    width: 32,
-    height: 32,
-    borderRadius: 10,
+    width: 32, height: 32, borderRadius: 10,
     backgroundColor: colors.surfaceSecondary,
-    alignItems: "center",
-    justifyContent: "center",
-    borderWidth: 1,
-    borderColor: colors.border,
+    alignItems: "center", justifyContent: "center",
+    borderWidth: 1, borderColor: colors.border,
   },
 });

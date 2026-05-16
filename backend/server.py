@@ -1,10 +1,12 @@
-from fastapi import FastAPI, APIRouter, HTTPException, Header, Request
+from fastapi import FastAPI, APIRouter, HTTPException, Header
 from dotenv import load_dotenv
 from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
 import os
 import logging
 import uuid
+import random
+import string
 import httpx
 from pathlib import Path
 from pydantic import BaseModel, Field
@@ -14,7 +16,6 @@ from datetime import datetime, timezone, timedelta
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / '.env')
 
-# MongoDB
 mongo_url = os.environ['MONGO_URL']
 client = AsyncIOMotorClient(mongo_url)
 db = client[os.environ['DB_NAME']]
@@ -24,25 +25,16 @@ EMERGENT_LLM_KEY = os.environ.get('EMERGENT_LLM_KEY', '')
 app = FastAPI()
 api_router = APIRouter(prefix="/api")
 
-# ---------- Palermo ZTL Centro Storico polygon (approx, real boundaries) ----------
-# Bounded by Via Cavour (N), Foro Italico (E), Via Lincoln (S), Via Roma/Maqueda (W)
+# ---------- Palermo ZTL Centro Storico polygon ----------
 PALERMO_ZTL_POLYGON: List[Tuple[float, float]] = [
-    (13.3580, 38.1240),  # NW - Politeama area / Via Cavour
-    (13.3635, 38.1245),  # N - Teatro Massimo
-    (13.3690, 38.1250),  # NE - Via Cavour / Cala
-    (13.3745, 38.1225),  # E upper - La Cala port
-    (13.3760, 38.1190),  # E - Foro Italico
-    (13.3735, 38.1135),  # SE - Sant'Erasmo
-    (13.3675, 38.1115),  # S - Via Lincoln / Stazione
-    (13.3605, 38.1120),  # SW - Via Lincoln west
-    (13.3570, 38.1160),  # W - Via Roma south
-    (13.3565, 38.1200),  # W - Via Roma mid
-    (13.3580, 38.1240),  # close
+    (13.3580, 38.1240), (13.3635, 38.1245), (13.3690, 38.1250),
+    (13.3745, 38.1225), (13.3760, 38.1190), (13.3735, 38.1135),
+    (13.3675, 38.1115), (13.3605, 38.1120), (13.3570, 38.1160),
+    (13.3565, 38.1200), (13.3580, 38.1240),
 ]
 
 
 def point_in_polygon(lon: float, lat: float, poly: List[Tuple[float, float]]) -> bool:
-    """Ray-casting algorithm. poly is list of (lon, lat) tuples."""
     n = len(poly)
     inside = False
     j = n - 1
@@ -58,16 +50,20 @@ def point_in_polygon(lon: float, lat: float, poly: List[Tuple[float, float]]) ->
     return inside
 
 
+def haversine_km(a_lat, a_lon, b_lat, b_lon):
+    from math import radians, sin, cos, sqrt, atan2
+    R = 6371.0
+    dlat = radians(b_lat - a_lat)
+    dlon = radians(b_lon - a_lon)
+    h = sin(dlat / 2) ** 2 + cos(radians(a_lat)) * cos(radians(b_lat)) * sin(dlon / 2) ** 2
+    return 2 * R * atan2(sqrt(h), sqrt(1 - h))
+
+
+def generate_invite_code() -> str:
+    return "".join(random.choices(string.ascii_uppercase + string.digits, k=6))
+
+
 # ---------- Models ----------
-class User(BaseModel):
-    user_id: str
-    email: str
-    name: str
-    picture: Optional[str] = None
-    vehicle_size: str = "medium"  # small, medium, large
-    ztl_pass: bool = False
-
-
 class SessionRequest(BaseModel):
     session_id: str
 
@@ -75,6 +71,23 @@ class SessionRequest(BaseModel):
 class ProfileUpdate(BaseModel):
     vehicle_size: Optional[str] = None
     ztl_pass: Optional[bool] = None
+
+
+class RoleSet(BaseModel):
+    role: str  # private | employee | company
+
+
+class CompanySetup(BaseModel):
+    company_name: str
+
+
+class CompanyJoin(BaseModel):
+    invite_code: str
+
+
+class LocationPing(BaseModel):
+    lat: float
+    lon: float
 
 
 class DeliveryCreate(BaseModel):
@@ -86,24 +99,16 @@ class DeliveryCreate(BaseModel):
 
 
 class DeliveryUpdate(BaseModel):
-    status: Optional[str] = None  # pending | done
-
-
-class Delivery(BaseModel):
-    id: str
-    user_id: str
-    address: str
-    lat: float
-    lon: float
-    recipient: Optional[str] = None
-    notes: Optional[str] = None
-    in_ztl: bool = False
-    status: str = "pending"
-    created_at: str
+    status: Optional[str] = None
 
 
 class OCRRequest(BaseModel):
-    image_base64: str  # data URL or pure base64
+    image_base64: str
+
+
+class RouteOptimizeRequest(BaseModel):
+    start_lat: float
+    start_lon: float
 
 
 # ---------- Auth helper ----------
@@ -129,7 +134,6 @@ async def get_current_user(authorization: Optional[str] = Header(None)) -> dict:
 # ---------- Auth routes ----------
 @api_router.post("/auth/session")
 async def create_session(body: SessionRequest):
-    """Verify session_id with Emergent, upsert user, store session."""
     async with httpx.AsyncClient(timeout=15.0) as hc:
         r = await hc.get(
             "https://demobackend.emergentagent.com/auth/v1/env/oauth/session-data",
@@ -159,6 +163,9 @@ async def create_session(body: SessionRequest):
             "picture": picture,
             "vehicle_size": "medium",
             "ztl_pass": False,
+            "role": None,
+            "company_id": None,
+            "language": "it",
             "created_at": datetime.now(timezone.utc).isoformat(),
         })
 
@@ -176,6 +183,9 @@ async def create_session(body: SessionRequest):
 @api_router.get("/auth/me")
 async def auth_me(authorization: Optional[str] = Header(None)):
     user = await get_current_user(authorization)
+    if user.get("company_id"):
+        company = await db.companies.find_one({"company_id": user["company_id"]}, {"_id": 0})
+        user["company"] = company
     return user
 
 
@@ -185,6 +195,89 @@ async def auth_logout(authorization: Optional[str] = Header(None)):
         token = authorization.split(" ", 1)[1]
         await db.user_sessions.delete_one({"session_token": token})
     return {"ok": True}
+
+
+# ---------- Onboarding / Role ----------
+@api_router.post("/onboarding/role")
+async def set_role(body: RoleSet, authorization: Optional[str] = Header(None)):
+    user = await get_current_user(authorization)
+    if body.role not in ("private", "employee", "company"):
+        raise HTTPException(400, "Invalid role")
+    await db.users.update_one({"user_id": user["user_id"]}, {"$set": {"role": body.role}})
+    user = await db.users.find_one({"user_id": user["user_id"]}, {"_id": 0})
+    return user
+
+
+@api_router.post("/company/setup")
+async def company_setup(body: CompanySetup, authorization: Optional[str] = Header(None)):
+    user = await get_current_user(authorization)
+    if user.get("role") != "company":
+        raise HTTPException(403, "Only company role can create a company")
+    if user.get("company_id"):
+        existing = await db.companies.find_one({"company_id": user["company_id"]}, {"_id": 0})
+        if existing:
+            return existing
+    # Generate unique invite code
+    code = generate_invite_code()
+    while await db.companies.find_one({"invite_code": code}):
+        code = generate_invite_code()
+    company_id = f"co_{uuid.uuid4().hex[:10]}"
+    company = {
+        "company_id": company_id,
+        "name": body.company_name.strip(),
+        "invite_code": code,
+        "owner_id": user["user_id"],
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+    await db.companies.insert_one(company.copy())
+    await db.users.update_one({"user_id": user["user_id"]}, {"$set": {"company_id": company_id}})
+    return company
+
+
+@api_router.post("/company/join")
+async def company_join(body: CompanyJoin, authorization: Optional[str] = Header(None)):
+    user = await get_current_user(authorization)
+    if user.get("role") != "employee":
+        raise HTTPException(403, "Only employee role can join a company")
+    company = await db.companies.find_one({"invite_code": body.invite_code.strip().upper()}, {"_id": 0})
+    if not company:
+        raise HTTPException(404, "Codice invito non valido")
+    await db.users.update_one({"user_id": user["user_id"]}, {"$set": {"company_id": company["company_id"]}})
+    return company
+
+
+@api_router.get("/company/employees")
+async def company_employees(authorization: Optional[str] = Header(None)):
+    user = await get_current_user(authorization)
+    if user.get("role") != "company" or not user.get("company_id"):
+        raise HTTPException(403, "Only the company owner can list employees")
+    cursor = db.users.find(
+        {"company_id": user["company_id"], "role": "employee"},
+        {"_id": 0, "email": 1, "name": 1, "user_id": 1, "picture": 1,
+         "vehicle_size": 1, "ztl_pass": 1, "last_lat": 1, "last_lon": 1, "last_seen": 1},
+    )
+    employees = await cursor.to_list(500)
+    # Attach delivery summary
+    out = []
+    for emp in employees:
+        deliveries = await db.deliveries.find(
+            {"user_id": emp["user_id"]}, {"_id": 0}
+        ).to_list(500)
+        total = len(deliveries)
+        done = sum(1 for d in deliveries if d.get("status") == "done")
+        ztl_warn = sum(1 for d in deliveries if d.get("in_ztl") and not emp.get("ztl_pass"))
+        out.append({
+            **emp,
+            "deliveries": deliveries,
+            "summary": {
+                "total": total,
+                "done": done,
+                "pending": total - done,
+                "ztl_warnings": ztl_warn,
+                "completion_pct": round((done / total) * 100) if total else 0,
+            },
+        })
+    return out
 
 
 # ---------- Profile ----------
@@ -198,20 +291,32 @@ async def update_profile(body: ProfileUpdate, authorization: Optional[str] = Hea
     return user
 
 
-# ---------- Geocode (Nominatim proxy) ----------
+# ---------- Location ----------
+@api_router.post("/location/ping")
+async def location_ping(body: LocationPing, authorization: Optional[str] = Header(None)):
+    user = await get_current_user(authorization)
+    await db.users.update_one(
+        {"user_id": user["user_id"]},
+        {"$set": {
+            "last_lat": body.lat,
+            "last_lon": body.lon,
+            "last_seen": datetime.now(timezone.utc).isoformat(),
+        }},
+    )
+    return {"ok": True}
+
+
+# ---------- Geocode (Italy-wide) ----------
 @api_router.get("/geocode/search")
 async def geocode_search(q: str):
-    """Autocomplete via Nominatim, biased to Palermo."""
     if not q or len(q) < 3:
         return []
     params = {
         "q": q,
         "format": "json",
         "addressdetails": 1,
-        "limit": 6,
+        "limit": 8,
         "countrycodes": "it",
-        "viewbox": "13.28,38.20,13.45,38.05",  # Palermo bbox
-        "bounded": 0,
     }
     async with httpx.AsyncClient(timeout=10.0) as hc:
         r = await hc.get(
@@ -222,18 +327,15 @@ async def geocode_search(q: str):
     if r.status_code != 200:
         return []
     results = r.json()
-    out = []
-    for item in results:
-        out.append({
-            "display_name": item.get("display_name"),
-            "lat": float(item.get("lat")),
-            "lon": float(item.get("lon")),
-            "address": item.get("address", {}),
-        })
-    return out
+    return [{
+        "display_name": item.get("display_name"),
+        "lat": float(item.get("lat")),
+        "lon": float(item.get("lon")),
+        "address": item.get("address", {}),
+    } for item in results]
 
 
-# ---------- ZTL Check ----------
+# ---------- ZTL ----------
 @api_router.get("/ztl/check")
 async def ztl_check(lat: float, lon: float):
     return {"in_ztl": point_in_polygon(lon, lat, PALERMO_ZTL_POLYGON)}
@@ -241,23 +343,27 @@ async def ztl_check(lat: float, lon: float):
 
 @api_router.get("/ztl/polygon")
 async def ztl_polygon():
-    # Return as list of {lat, lng} for the map
     return {"polygon": [{"latitude": lat, "longitude": lon} for (lon, lat) in PALERMO_ZTL_POLYGON]}
 
 
 # ---------- Deliveries ----------
-@api_router.get("/deliveries", response_model=List[Delivery])
+@api_router.get("/deliveries")
 async def list_deliveries(authorization: Optional[str] = Header(None)):
     user = await get_current_user(authorization)
-    cursor = db.deliveries.find({"user_id": user["user_id"]}, {"_id": 0}).sort("created_at", 1)
+    cursor = db.deliveries.find({"user_id": user["user_id"]}, {"_id": 0}).sort("order_index", 1)
     items = await cursor.to_list(500)
     return items
 
 
-@api_router.post("/deliveries", response_model=Delivery)
+@api_router.post("/deliveries")
 async def create_delivery(body: DeliveryCreate, authorization: Optional[str] = Header(None)):
     user = await get_current_user(authorization)
     in_ztl = point_in_polygon(body.lon, body.lat, PALERMO_ZTL_POLYGON)
+    # next order index
+    last = await db.deliveries.find_one(
+        {"user_id": user["user_id"]}, sort=[("order_index", -1)], projection={"_id": 0, "order_index": 1}
+    )
+    next_idx = (last.get("order_index", 0) + 1) if last else 1
     delivery = {
         "id": f"d_{uuid.uuid4().hex[:12]}",
         "user_id": user["user_id"],
@@ -268,13 +374,14 @@ async def create_delivery(body: DeliveryCreate, authorization: Optional[str] = H
         "notes": body.notes,
         "in_ztl": in_ztl,
         "status": "pending",
+        "order_index": next_idx,
         "created_at": datetime.now(timezone.utc).isoformat(),
     }
     await db.deliveries.insert_one(delivery.copy())
     return delivery
 
 
-@api_router.put("/deliveries/{delivery_id}", response_model=Delivery)
+@api_router.put("/deliveries/{delivery_id}")
 async def update_delivery(delivery_id: str, body: DeliveryUpdate, authorization: Optional[str] = Header(None)):
     user = await get_current_user(authorization)
     updates = {k: v for k, v in body.dict().items() if v is not None}
@@ -296,14 +403,72 @@ async def delete_delivery(delivery_id: str, authorization: Optional[str] = Heade
     return {"ok": True}
 
 
-# ---------- OCR (GPT-4o vision via Emergent LLM key) ----------
+# ---------- Route Optimization ----------
+@api_router.post("/route/optimize")
+async def route_optimize(body: RouteOptimizeRequest, authorization: Optional[str] = Header(None)):
+    user = await get_current_user(authorization)
+    pending = await db.deliveries.find(
+        {"user_id": user["user_id"], "status": {"$ne": "done"}}, {"_id": 0}
+    ).to_list(500)
+    if not pending:
+        return {"order": [], "polyline": [], "distance_km": 0, "duration_min": 0}
+
+    # Nearest-neighbor ordering
+    remaining = list(pending)
+    ordered = []
+    cur_lat, cur_lon = body.start_lat, body.start_lon
+    while remaining:
+        idx = min(
+            range(len(remaining)),
+            key=lambda i: haversine_km(cur_lat, cur_lon, remaining[i]["lat"], remaining[i]["lon"]),
+        )
+        nxt = remaining.pop(idx)
+        ordered.append(nxt)
+        cur_lat, cur_lon = nxt["lat"], nxt["lon"]
+
+    # Persist new order_index
+    for i, d in enumerate(ordered, start=1):
+        await db.deliveries.update_one(
+            {"id": d["id"], "user_id": user["user_id"]},
+            {"$set": {"order_index": i}},
+        )
+
+    # Build OSRM request (start + ordered stops)
+    coords = [f"{body.start_lon},{body.start_lat}"] + [f"{d['lon']},{d['lat']}" for d in ordered]
+    osrm_url = f"https://router.project-osrm.org/route/v1/driving/{';'.join(coords)}"
+    polyline_coords: List[List[float]] = []
+    distance_km = 0.0
+    duration_min = 0.0
+    try:
+        async with httpx.AsyncClient(timeout=20.0) as hc:
+            r = await hc.get(osrm_url, params={"overview": "full", "geometries": "geojson"})
+        if r.status_code == 200:
+            j = r.json()
+            if j.get("routes"):
+                route = j["routes"][0]
+                # GeoJSON: [[lon,lat], ...] -> convert to [lat, lon] for Leaflet
+                polyline_coords = [[c[1], c[0]] for c in route["geometry"]["coordinates"]]
+                distance_km = round(route["distance"] / 1000, 2)
+                duration_min = round(route["duration"] / 60, 1)
+    except Exception as e:
+        logging.warning(f"OSRM failed: {e}")
+
+    return {
+        "order": [{"id": d["id"], "address": d["address"], "lat": d["lat"], "lon": d["lon"], "in_ztl": d["in_ztl"]} for d in ordered],
+        "polyline": polyline_coords,
+        "distance_km": distance_km,
+        "duration_min": duration_min,
+        "start": {"lat": body.start_lat, "lon": body.start_lon},
+    }
+
+
+# ---------- OCR ----------
 @api_router.post("/ocr/extract")
 async def ocr_extract(body: OCRRequest, authorization: Optional[str] = Header(None)):
     await get_current_user(authorization)
     if not EMERGENT_LLM_KEY:
         raise HTTPException(500, "LLM key not configured")
 
-    # Strip data URL prefix if present
     img_b64 = body.image_base64
     if img_b64.startswith("data:"):
         img_b64 = img_b64.split(",", 1)[1]
@@ -315,23 +480,21 @@ async def ocr_extract(body: OCRRequest, authorization: Optional[str] = Header(No
             api_key=EMERGENT_LLM_KEY,
             session_id=f"ocr_{uuid.uuid4().hex[:8]}",
             system_message=(
-                "You extract delivery shipping address info from photos of labels. "
-                "Return STRICT JSON with keys: address (full street, number, city, postal_code, country), "
-                "recipient (person/company name if visible, else null). "
-                "Focus on addresses in Palermo, Italy when possible. "
-                "ONLY respond with the JSON object, no markdown, no commentary."
+                "Estrai i dati dell'indirizzo di spedizione da foto di etichette. "
+                "Rispondi con JSON STRETTO con chiavi: address (via, numero, città, CAP, paese), "
+                "recipient (persona/azienda se visibile, altrimenti null). "
+                "RISPONDI SOLO con l'oggetto JSON, nessun markdown."
             ),
         ).with_model("openai", "gpt-4o")
 
         image = ImageContent(image_base64=img_b64)
         msg = UserMessage(
-            text="Extract the shipping address from this label. Return JSON only.",
+            text="Estrai l'indirizzo di spedizione dall'etichetta. Restituisci solo JSON.",
             file_contents=[image],
         )
         response = await chat.send_message(msg)
         text = (response or "").strip()
 
-        # Try parse JSON
         import json
         import re
         json_match = re.search(r'\{.*\}', text, re.DOTALL)
@@ -378,6 +541,8 @@ async def on_startup():
     await db.user_sessions.create_index("session_token", unique=True)
     await db.user_sessions.create_index("expires_at", expireAfterSeconds=0)
     await db.deliveries.create_index("user_id")
+    await db.companies.create_index("company_id", unique=True)
+    await db.companies.create_index("invite_code", unique=True)
 
 
 @app.on_event("shutdown")

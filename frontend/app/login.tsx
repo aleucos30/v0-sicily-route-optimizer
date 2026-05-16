@@ -18,6 +18,7 @@ import { useRouter } from "expo-router";
 import * as Haptics from "expo-haptics";
 import { useAuth } from "@/src/context/AuthContext";
 import { colors, spacing, radius } from "@/src/theme";
+import { t } from "@/src/i18n";
 
 const BACKEND_URL = process.env.EXPO_PUBLIC_BACKEND_URL;
 
@@ -78,7 +79,7 @@ export default function Login() {
   }, [processSessionId]);
 
   useEffect(() => {
-    if (user) router.replace("/dashboard");
+    if (user) router.replace("/");
   }, [user, router]);
 
   const handleLogin = async () => {
@@ -108,10 +109,10 @@ export default function Login() {
         if (hashMatch) sid = decodeURIComponent(hashMatch[1]);
         else if (qMatch) sid = decodeURIComponent(qMatch[1]);
         if (sid) await processSessionId(sid);
-        else Alert.alert("Login cancelled", "No session received");
+        else Alert.alert(t.loginFailed, "Nessuna sessione ricevuta");
       }
     } catch (e: any) {
-      Alert.alert("Login failed", String(e?.message || e));
+      Alert.alert(t.loginFailed, String(e?.message || e));
     } finally {
       setBusy(false);
     }
@@ -129,15 +130,13 @@ export default function Login() {
           <View style={styles.logoBadge}>
             <Ionicons name="map" size={28} color={colors.brand} />
           </View>
-          <Text style={styles.brand}>SpeedyMap</Text>
-          <Text style={styles.tagline}>Delivery routing for Palermo</Text>
+          <Text style={styles.brand}>{t.brand}</Text>
+          <Text style={styles.tagline}>{t.tagline}</Text>
         </View>
 
         <View style={styles.bottom}>
-          <Text style={styles.title}>Welcome back, driver</Text>
-          <Text style={styles.subtitle}>
-            Plan stops, avoid ZTL fines, and finish your route faster.
-          </Text>
+          <Text style={styles.title}>{t.welcome}</Text>
+          <Text style={styles.subtitle}>{t.welcomeSub}</Text>
 
           <Pressable
             testID="google-login-button"
@@ -154,14 +153,12 @@ export default function Login() {
             ) : (
               <>
                 <Ionicons name="logo-google" size={18} color={colors.onBrand} />
-                <Text style={styles.ctaText}>Continue with Google</Text>
+                <Text style={styles.ctaText}>{t.continueGoogle}</Text>
               </>
             )}
           </Pressable>
 
-          <Text style={styles.legal}>
-            By continuing you agree to deliver responsibly inside Palermo's ZTL rules.
-          </Text>
+          <Text style={styles.legal}>{t.legal}</Text>
         </View>
       </SafeAreaView>
     </View>

@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useEffect } from "react";
+import React, { useMemo, useRef } from "react";
 import { StyleSheet, View, Platform } from "react-native";
 import { WebView } from "react-native-webview";
 
@@ -8,6 +8,7 @@ type Marker = {
   lon: number;
   label?: string;
   color?: string;
+  badge?: string | number;
 };
 
 type Props = {
@@ -15,6 +16,7 @@ type Props = {
   zoom?: number;
   markers?: Marker[];
   polygon?: { latitude: number; longitude: number }[];
+  polyline?: number[][]; // [[lat,lon], ...]
   onMarkerPress?: (id: string) => void;
 };
 
@@ -22,12 +24,14 @@ function buildHtml(
   center: { latitude: number; longitude: number },
   zoom: number,
   markers: Marker[],
-  polygon: { latitude: number; longitude: number }[]
+  polygon: { latitude: number; longitude: number }[],
+  polyline: number[][]
 ) {
   const markersJson = JSON.stringify(markers || []);
   const polygonJson = JSON.stringify(
     (polygon || []).map((p) => [p.latitude, p.longitude])
   );
+  const polylineJson = JSON.stringify(polyline || []);
   return `<!DOCTYPE html>
 <html><head>
 <meta charset="utf-8"/>
@@ -37,14 +41,30 @@ function buildHtml(
   html, body, #map { margin:0; padding:0; height:100%; width:100%; background:#000; }
   .leaflet-container { background:#0a0a0a; }
   .pulse-marker {
-    width:18px;height:18px;border-radius:50%;
+    width:22px;height:22px;border-radius:50%;
     background:#FF5A00;border:3px solid #fff;
     box-shadow:0 0 0 4px rgba(255,90,0,0.35);
+    display:flex;align-items:center;justify-content:center;
+    color:#fff;font-weight:700;font-size:11px;font-family:system-ui;
   }
   .ztl-marker {
-    width:18px;height:18px;border-radius:50%;
+    width:22px;height:22px;border-radius:50%;
     background:#DC2626;border:3px solid #fff;
     box-shadow:0 0 0 4px rgba(220,38,38,0.35);
+    display:flex;align-items:center;justify-content:center;
+    color:#fff;font-weight:700;font-size:11px;font-family:system-ui;
+  }
+  .blue-marker {
+    width:22px;height:22px;border-radius:50%;
+    background:#3B82F6;border:3px solid #fff;
+    box-shadow:0 0 0 4px rgba(59,130,246,0.35);
+    display:flex;align-items:center;justify-content:center;
+    color:#fff;font-weight:700;font-size:11px;font-family:system-ui;
+  }
+  .start-marker {
+    width:18px;height:18px;border-radius:50%;
+    background:#10B981;border:3px solid #fff;
+    box-shadow:0 0 0 6px rgba(16,185,129,0.35);
   }
   .leaflet-popup-content-wrapper {
     background:#111;color:#fff;border-radius:8px;
@@ -71,8 +91,9 @@ function buildHtml(
 
   var markers = ${markersJson};
   markers.forEach(function(m) {
-    var iconCls = m.color === 'red' ? 'ztl-marker' : 'pulse-marker';
-    var icon = L.divIcon({ className: '', html: '<div class="'+iconCls+'"></div>', iconSize:[18,18], iconAnchor:[9,9]});
+    var iconCls = m.color === 'red' ? 'ztl-marker' : (m.color === 'blue' ? 'blue-marker' : (m.color === 'green' ? 'start-marker' : 'pulse-marker'));
+    var badge = (m.badge !== undefined && m.badge !== null) ? String(m.badge) : '';
+    var icon = L.divIcon({ className: '', html: '<div class="'+iconCls+'">'+badge+'</div>', iconSize:[22,22], iconAnchor:[11,11]});
     var marker = L.marker([m.lat, m.lon], { icon: icon }).addTo(map);
     if (m.label) marker.bindPopup(m.label);
     marker.on('click', function() {
@@ -81,6 +102,12 @@ function buildHtml(
       } catch(e) {}
     });
   });
+
+  var line = ${polylineJson};
+  if (line && line.length > 1) {
+    var poly = L.polyline(line, { color: '#FF5A00', weight: 5, opacity: 0.9 }).addTo(map);
+    try { map.fitBounds(poly.getBounds(), { padding: [40,40] }); } catch(e) {}
+  }
 
   function recenter(lat, lng, z) { map.setView([lat,lng], z || map.getZoom()); }
   window.addEventListener('message', function(ev){
@@ -93,10 +120,10 @@ function buildHtml(
 </body></html>`;
 }
 
-export default function MapView({ center, zoom = 14, markers = [], polygon = [], onMarkerPress }: Props) {
+export default function MapView({ center, zoom = 14, markers = [], polygon = [], polyline = [], onMarkerPress }: Props) {
   const html = useMemo(
-    () => buildHtml(center, zoom, markers, polygon),
-    [center.latitude, center.longitude, zoom, markers, polygon]
+    () => buildHtml(center, zoom, markers, polygon, polyline),
+    [center.latitude, center.longitude, zoom, markers, polygon, polyline]
   );
   const webRef = useRef<WebView>(null);
 

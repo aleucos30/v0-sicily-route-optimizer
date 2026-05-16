@@ -20,7 +20,9 @@ export default function RootLayout() {
           >
             <Stack.Screen name="index" />
             <Stack.Screen name="login" />
+            <Stack.Screen name="onboarding" />
             <Stack.Screen name="dashboard" />
+            <Stack.Screen name="company" />
             <Stack.Screen name="add-stop" options={{ presentation: "modal", animation: "slide_from_bottom" }} />
           </Stack>
         </AuthProvider>
