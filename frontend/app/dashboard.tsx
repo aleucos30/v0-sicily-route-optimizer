@@ -268,14 +268,6 @@ export default function Dashboard() {
     return 6;
   }, [myPos, deliveries.length]);
 
-  // Animate FAB to stick to top of sheet
-  const fabAnimatedStyle = useAnimatedStyle(() => {
-    const idx = animatedIndex.current?.value ?? 0;
-    // sheet height fractions: 30/55/90
-    const heightPct = interpolate(idx, [0, 1, 2], [0.30, 0.55, 0.90], Extrapolate.CLAMP);
-    return { bottom: heightPct * 100 } as any;
-  });
-
   return (
     <View style={styles.root}>
       {/* Map area */}
