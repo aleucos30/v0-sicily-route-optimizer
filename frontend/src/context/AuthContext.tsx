@@ -147,6 +147,22 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     [token]
   );
 
+  const switchRole = useCallback(
+    async (role: Exclude<Role, null>): Promise<User | null> => {
+      if (!token) return null;
+      const r = await fetch(`${BACKEND_URL}/api/profile/switch-role`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ role }),
+      });
+      if (!r.ok) return null;
+      const u = await r.json();
+      setUser(u);
+      return u;
+    },
+    [token]
+  );
+
   const setupCompany = useCallback(
     async (name: string): Promise<Company | null> => {
       if (!token) return null;
@@ -184,7 +200,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   return (
     <Ctx.Provider
-      value={{ user, token, loading, setSession, refresh, logout, updateProfile, setRole, setupCompany, joinCompany }}
+      value={{ user, token, loading, setSession, refresh, logout, updateProfile, setRole, switchRole, setupCompany, joinCompany }}
     >
       {children}
     </Ctx.Provider>

@@ -77,6 +77,15 @@ class RoleSet(BaseModel):
     role: str  # private | employee | company
 
 
+class RoleSwitch(BaseModel):
+    role: str  # private | employee | company
+
+
+class MessageCreate(BaseModel):
+    to_user_id: str
+    text: str
+
+
 class CompanySetup(BaseModel):
     company_name: str
 
@@ -205,6 +214,44 @@ async def set_role(body: RoleSet, authorization: Optional[str] = Header(None)):
         raise HTTPException(400, "Invalid role")
     await db.users.update_one({"user_id": user["user_id"]}, {"$set": {"role": body.role}})
     user = await db.users.find_one({"user_id": user["user_id"]}, {"_id": 0})
+    return user
+
+
+@api_router.post("/profile/switch-role")
+async def switch_role(body: RoleSwitch, authorization: Optional[str] = Header(None)):
+    """Switch account type. Resets company_id so user must re-onboard."""
+    user = await get_current_user(authorization)
+    if body.role not in ("private", "employee", "company"):
+        raise HTTPException(400, "Invalid role")
+
+    updates: dict = {"role": body.role}
+
+    # Leaving a company (employee or company owner)
+    old_role = user.get("role")
+    old_company_id = user.get("company_id")
+
+    if old_role == "company" and old_company_id and body.role != "company":
+        # The company owner leaves -> delete the company so its invite code is invalidated
+        await db.companies.delete_many({"company_id": old_company_id, "owner_id": user["user_id"]})
+        # Employees that were in this company lose their link
+        await db.users.update_many(
+            {"company_id": old_company_id, "user_id": {"$ne": user["user_id"]}},
+            {"$set": {"company_id": None}},
+        )
+        updates["company_id"] = None
+    elif old_role == "employee" and body.role != "employee":
+        # Leaving as employee
+        updates["company_id"] = None
+    elif body.role == "company" and old_company_id is None:
+        updates["company_id"] = None
+    elif body.role == "employee":
+        # Must re-join, clear company link
+        updates["company_id"] = None
+
+    await db.users.update_one({"user_id": user["user_id"]}, {"$set": updates})
+    user = await db.users.find_one({"user_id": user["user_id"]}, {"_id": 0})
+    if user.get("company_id"):
+        user["company"] = await db.companies.find_one({"company_id": user["company_id"]}, {"_id": 0})
     return user
 
 
@@ -514,6 +561,126 @@ async def ocr_extract(body: OCRRequest, authorization: Optional[str] = Header(No
         raise HTTPException(500, f"OCR failed: {str(e)}")
 
 
+# ---------- Chat / Messages ----------
+@api_router.post("/messages")
+async def send_message(body: MessageCreate, authorization: Optional[str] = Header(None)):
+    user = await get_current_user(authorization)
+    if not body.text.strip():
+        raise HTTPException(400, "Empty message")
+
+    other = await db.users.find_one({"user_id": body.to_user_id}, {"_id": 0})
+    if not other:
+        raise HTTPException(404, "Recipient not found")
+
+    # Authorization rule: company<->employees in same company only
+    company_id = user.get("company_id")
+    if not company_id or other.get("company_id") != company_id:
+        raise HTTPException(403, "Only employees and the company can chat with each other")
+    if user["user_id"] == other["user_id"]:
+        raise HTTPException(400, "Cannot message yourself")
+
+    msg = {
+        "id": f"m_{uuid.uuid4().hex[:12]}",
+        "company_id": company_id,
+        "from_user_id": user["user_id"],
+        "to_user_id": body.to_user_id,
+        "text": body.text.strip(),
+        "read": False,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+    await db.messages.insert_one(msg.copy())
+    return msg
+
+
+@api_router.get("/messages")
+async def list_messages(with_user: str, authorization: Optional[str] = Header(None)):
+    """Get the conversation between the current user and `with_user`."""
+    user = await get_current_user(authorization)
+    other = await db.users.find_one({"user_id": with_user}, {"_id": 0})
+    if not other:
+        raise HTTPException(404, "User not found")
+    company_id = user.get("company_id")
+    if not company_id or other.get("company_id") != company_id:
+        raise HTTPException(403, "Cannot view this conversation")
+
+    cursor = db.messages.find(
+        {
+            "company_id": company_id,
+            "$or": [
+                {"from_user_id": user["user_id"], "to_user_id": with_user},
+                {"from_user_id": with_user, "to_user_id": user["user_id"]},
+            ],
+        },
+        {"_id": 0},
+    ).sort("created_at", 1)
+    msgs = await cursor.to_list(500)
+
+    # Mark received-by-me messages as read
+    await db.messages.update_many(
+        {"company_id": company_id, "from_user_id": with_user, "to_user_id": user["user_id"], "read": False},
+        {"$set": {"read": True}},
+    )
+    return msgs
+
+
+@api_router.get("/messages/threads")
+async def list_threads(authorization: Optional[str] = Header(None)):
+    """For company: list of employees with last message + unread count.
+       For employee: just the company owner thread."""
+    user = await get_current_user(authorization)
+    company_id = user.get("company_id")
+    if not company_id:
+        return []
+
+    if user.get("role") == "company":
+        peers = await db.users.find(
+            {"company_id": company_id, "role": "employee"},
+            {"_id": 0, "user_id": 1, "name": 1, "email": 1, "picture": 1},
+        ).to_list(500)
+    else:
+        company = await db.companies.find_one({"company_id": company_id}, {"_id": 0})
+        if not company:
+            return []
+        owner = await db.users.find_one(
+            {"user_id": company["owner_id"]},
+            {"_id": 0, "user_id": 1, "name": 1, "email": 1, "picture": 1},
+        )
+        peers = [owner] if owner else []
+
+    out = []
+    for p in peers:
+        last = await db.messages.find_one(
+            {
+                "company_id": company_id,
+                "$or": [
+                    {"from_user_id": user["user_id"], "to_user_id": p["user_id"]},
+                    {"from_user_id": p["user_id"], "to_user_id": user["user_id"]},
+                ],
+            },
+            {"_id": 0},
+            sort=[("created_at", -1)],
+        )
+        unread = await db.messages.count_documents(
+            {
+                "company_id": company_id,
+                "from_user_id": p["user_id"],
+                "to_user_id": user["user_id"],
+                "read": False,
+            }
+        )
+        out.append({
+            "peer": p,
+            "last_message": last,
+            "unread": unread,
+        })
+    # Sort: unread first, then by last message time
+    out.sort(key=lambda x: (
+        -x["unread"],
+        -(datetime.fromisoformat(x["last_message"]["created_at"].replace("Z", "+00:00")).timestamp() if x["last_message"] else 0)
+    ))
+    return out
+
+
 # ---------- Root ----------
 @api_router.get("/")
 async def root():
@@ -543,6 +710,7 @@ async def on_startup():
     await db.deliveries.create_index("user_id")
     await db.companies.create_index("company_id", unique=True)
     await db.companies.create_index("invite_code", unique=True)
+    await db.messages.create_index([("company_id", 1), ("from_user_id", 1), ("to_user_id", 1), ("created_at", 1)])
 
 
 @app.on_event("shutdown")
